@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Set `max_concurrent` in `model-settings.json` to cap active requests per local model and queue the rest in order, with HTTP 429 when the queue fills or the wait expires.
+
 ## v26.12.6 — NemoChonk, lighter and faster
 
 > **v26.12.6 updates v26.12.5 for NemoChonk.** NemoChonk Nano now reads long prompts and large pictures without running out of memory, and answers many chats at once about five times faster. Everything else is v26.12.5, below.
