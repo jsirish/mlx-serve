@@ -12,9 +12,15 @@ const text_gen_live = &@import("../api/request_options.zig").text_gen_live;
 pub const Queue = struct {
     model: settings.ModelPath,
     mutex: std.Io.Mutex = .init,
-    waiters: std.DoublyLinkedList = .{},
+    /// Each lane is FIFO; `next` picks between them.
+    ordinary: std.DoublyLinkedList = .{},
+    priority: std.DoublyLinkedList = .{},
+    /// Priority requests started in a row while an ordinary one waited.
+    passed: u32 = 0,
     counts: Counts = .{},
 
+    /// Then the oldest ordinary request goes, so steady priority traffic cannot starve the rest.
+    const MAX_PASSED = 3;
     const Counts = struct { in_flight: u32 = 0, queued: u32 = 0, rejected_total: u64 = 0 };
     const Result = union(enum) { admitted, unlimited, full: u32, timeout: u32, cancelled, stopping };
     const Waiter = struct {
@@ -32,7 +38,8 @@ pub const Queue = struct {
         defer self.mutex.unlock(io);
         if (server.shutdown_requested.load(.acquire)) return .stopping;
         const limit = cache.requestLimit(io, self.model) orelse return .unlimited;
-        if (self.waiters.first == null and self.counts.in_flight < limit.max_concurrent) {
+        if (self.next() == null and self.counts.in_flight < limit.max_concurrent) {
+            self.passed = 0;
             self.counts.in_flight += 1;
             return .admitted;
         }
@@ -46,16 +53,17 @@ pub const Queue = struct {
 
         const deadline = nowMs(io) + @as(i64, limit.queue_timeout_s) * 1000;
         var waiter: Waiter = .{};
-        self.waiters.append(&waiter.node);
+        const lane = if (stream.priority) &self.priority else &self.ordinary;
+        lane.append(&waiter.node);
         self.counts.queued += 1;
         defer {
-            self.waiters.remove(&waiter.node);
+            lane.remove(&waiter.node);
             self.counts.queued -= 1;
             self.wakeNext(io);
         }
         while (true) {
             if (server.shutdown_requested.load(.acquire)) return .stopping;
-            // Stay linked for FIFO order, but never hold the queue lock across a Pong or Close.
+            // Stay linked to keep the place, but never hold the queue lock across a Pong or Close.
             self.mutex.unlock(io);
             const alive = if (stream.ws_mode) |ws| ws.queuedAlive() else !stream.peerClosed();
             self.mutex.lockUncancelable(io);
@@ -66,15 +74,16 @@ pub const Queue = struct {
                 self.counts.rejected_total += 1;
                 return .{ .timeout = limit.max_concurrent };
             }
-            // The head follows changes even if nobody else arrives. Each waiter keeps its deadline.
-            if (self.waiters.first == &waiter.node) {
+            // The next in line follows changes even if nobody else arrives. Each waiter keeps its deadline.
+            if (self.next() == &waiter.node) {
                 const current = cache.requestLimit(io, self.model) orelse return .unlimited;
                 if (self.counts.in_flight < current.max_concurrent) {
                     self.counts.in_flight += 1;
+                    self.passed = if (stream.priority and self.ordinary.first != null) self.passed + 1 else 0;
                     return .admitted;
                 }
             }
-            // A release signals the head. Wake periodically even without a release to notice a closed socket.
+            // A release signals the next in line. Wake periodically even without a release to notice a closed socket.
             waiter.ready.waitTimeout(io, &self.mutex, .{ .duration = .{
                 .raw = .fromMilliseconds(@min(50, left)),
                 .clock = .awake,
@@ -85,9 +94,14 @@ pub const Queue = struct {
         }
     }
 
+    fn next(self: *const Queue) ?*std.DoublyLinkedList.Node {
+        if (self.passed >= MAX_PASSED) if (self.ordinary.first) |node| return node;
+        return self.priority.first orelse self.ordinary.first;
+    }
+
     fn wakeNext(self: *Queue, io: std.Io) void {
-        const first: *Waiter = @fieldParentPtr("node", self.waiters.first orelse return);
-        first.ready.signal(io);
+        const waiter: *Waiter = @fieldParentPtr("node", self.next() orelse return);
+        waiter.ready.signal(io);
     }
 
     pub fn release(self: *Queue, io: std.Io) void {
@@ -304,6 +318,36 @@ test "model queue: concurrent clients enter in FIFO order and a disconnected wai
     try testing.expectEqual(1, clients[4].rank.?);
     try testing.expectEqual(2, clients[5].rank.?);
     try testing.expectEqual(Queue.Counts{ .in_flight = 1, .rejected_total = 1 }, q.snapshot(testing.io));
+}
+
+test "model queue: priority requests start first, but every fourth start goes to a waiting ordinary one" {
+    const saved = try Test.install(
+        \\{"/m":{"max_concurrent":1,"queue":8,"queue_timeout_s":5}}
+    );
+    defer Test.restore(saved);
+    var q: Queue = .{ .model = .{ .path = "/m" } };
+    var clients: [8]Test.Client = @splat(.{});
+    for (&clients) |*c| try c.open(testing.io);
+    defer for (&clients) |*c| c.close();
+    for (clients[3..]) |*c| c.conn.priority = true;
+    try testing.expectEqual(.admitted, q.acquire(&clients[0].conn));
+    var sequence = std.atomic.Value(usize).init(0);
+    {
+        var threads: [7]std.Thread = undefined;
+        var started: usize = 0;
+        defer for (threads[0..started]) |t| t.join();
+        defer q.release(testing.io);
+        for (&threads, clients[1..], 0..) |*t, *client, i| {
+            t.* = try std.Thread.spawn(.{}, Test.Client.takeTurn, .{ client, &q, &sequence });
+            started += 1;
+            try Test.waitForDepth(&q, i + 1);
+        }
+        // Priority takes no slot of its own: the cap still holds.
+        try testing.expectEqual(1, q.snapshot(testing.io).in_flight);
+    }
+    // Two ordinary requests, then five priority ones, by arrival.
+    for (clients[1..], [_]usize{ 3, 6, 0, 1, 2, 4, 5 }) |c, rank| try testing.expectEqual(rank, c.rank.?);
+    try testing.expectEqual(Queue.Counts{}, q.snapshot(testing.io));
 }
 
 test "model queue: metrics cover only configured models and escape their names" {
