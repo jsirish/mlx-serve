@@ -389,11 +389,30 @@ pub fn cookieSafe(v: []const u8) bool {
     return true;
 }
 
+/// Drops the form-encoded blanks a pasted key brings along at either end; one of only blanks stays, a wrong key.
+fn trimEncodedBlanks(v: []const u8) []const u8 {
+    const blanks = [_][]const u8{ "+", "%20", "%09", "%0D", "%0A", "%0d", "%0a" };
+    var s = v;
+    trim: while (true) {
+        for (blanks) |b| {
+            if (std.mem.startsWith(u8, s, b)) {
+                s = s[b.len..];
+                continue :trim;
+            }
+            if (std.mem.endsWith(u8, s, b)) {
+                s = s[0 .. s.len - b.len];
+                continue :trim;
+            }
+        }
+        return if (s.len == 0) v else s;
+    }
+}
+
 /// The still-encoded `api_key` of the login form's POST, or null when this is not that POST.
 pub fn loginFormKey(method: []const u8, path: []const u8, content_type: []const u8, body: []const u8) ?[]const u8 {
     if (!std.mem.eql(u8, method, "POST") or !isRoute(path, "/")) return null;
     if (!std.mem.startsWith(u8, content_type, "application/x-www-form-urlencoded")) return null;
-    const v = pairValue(body, '&', "api_key") orelse return null;
+    const v = trimEncodedBlanks(pairValue(body, '&', "api_key") orelse return null);
     return if (cookieSafe(v)) v else null;
 }
 
@@ -541,6 +560,12 @@ test "the login form's key is read from its own POST only (#887)" {
     try std.testing.expect(loginFormKey("GET", "/", "application/x-www-form-urlencoded", "api_key=x") == null);
     try std.testing.expect(loginFormKey("POST", "/v1/models", "application/x-www-form-urlencoded", "api_key=x") == null);
     try std.testing.expect(loginFormKey("POST", "/", "application/json", "{}") == null);
+    // Blanks around a pasted key go; the key's own encoded `+` stays.
+    try std.testing.expectEqualStrings("%2Bb%2B", loginFormKey("POST", "/", "application/x-www-form-urlencoded", "api_key=+%20%09%2Bb%2B%0D%0A+").?);
+    try std.testing.expectEqualStrings("++", loginFormKey("POST", "/", "application/x-www-form-urlencoded", "api_key=++").?);
+    // What the router compares it with.
+    try std.testing.expect(encodedKeyMatches("a%2Bb%2Fc%3D", "a+b/c="));
+    try std.testing.expect(!encodedKeyMatches("a%2Bb", "a+b/c="));
 }
 
 test "a console login lasts 30 days, never holds the key, and ends with its date or its key" {
@@ -572,10 +597,15 @@ test "a console login lasts 30 days, never holds the key, and ends with its date
     try std.testing.expect(!apiKeyAuthorized(try std.fmt.bufPrint(&line, "Cookie: x" ++ LOGIN_COOKIE ++ "={s}\r\n", .{pass}), "/"));
     try std.testing.expect(!apiKeyAuthorized("Cookie: " ++ LOGIN_COOKIE ++ "=a%2Bb%2Fc%3D\r\n", "/"));
     try std.testing.expect(!apiKeyAuthorized("Cookie: mlx_serve_key=a%2Bb%2Fc%3D\r\n", "/"));
+    // The signed date is the 30 days the browser was told, and the gate holds the cookie to it.
+    try std.testing.expect(loginPassValid(pass, "a+b/c=", wallSecs() + LOGIN_SECS - 60));
+    try std.testing.expect(!loginPassValid(pass, "a+b/c=", wallSecs() + LOGIN_SECS));
+    var pbuf: [128]u8 = undefined;
+    const ended = try loginPass(&pbuf, "a+b/c=", wallSecs());
+    try std.testing.expect(!apiKeyAuthorized(try std.fmt.bufPrint(&line, "Cookie: " ++ LOGIN_COOKIE ++ "={s}\r\n", .{ended}), "/"));
     // A login that ended is asked for again, not called a wrong key.
     try std.testing.expect(std.mem.indexOf(u8, loginPage("Cookie: " ++ LOGIN_COOKIE ++ "=1.00\r\n", "/"), "not accepted") == null);
 
-    var pbuf: [128]u8 = undefined;
     const p = try loginPass(&pbuf, "k", 1000);
     try std.testing.expect(loginPassValid(p, "k", 999));
     try std.testing.expect(!loginPassValid(p, "k", 1000)); // its date has come
