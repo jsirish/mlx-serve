@@ -112,9 +112,10 @@ pub const Conn = struct {
     cache_group: u64 = 0,
     cache_deadline_ms: ?u64 = null,
     cache_deadline_invalid: bool = false,
-    /// The current request's `X-MLX-Priority: high`, from loopback only, like a LoRA path: it may be prefilled at a
+    /// The current request's `X-MLX-Priority: high`, from this machine or, with an API key set, from any client (the key
+    /// gate has refused the rest): it takes a model's next free slot first (`model_queue.zig`) and may be prefilled at a
     /// running prefill's chunk boundaries with a longer uncached tail (`engines/mlx/prefill_interleave.zig`
-    /// `PRIORITY_MAX_TAIL`). From another machine the header is ignored, not refused: it changes no output.
+    /// `PRIORITY_MAX_TAIL`). From another machine without a key the header is ignored, not refused: it changes no output.
     priority: bool = false,
     /// Set while the inference thread writes (`holdWrites`): bytes the socket does not take within
     /// `HOLD_PATIENCE_MS` wait in `held` for `flush` on the connection thread.
@@ -217,7 +218,7 @@ pub const Conn = struct {
 
     pub fn noteRequestHeadersAt(c: *Conn, headers: []const u8, head_read_ms: i64) void {
         c.client = instr.Client.fromUserAgent(findHeaderValue(headers, "user-agent"));
-        c.priority = if (findHeaderValue(headers, "x-mlx-priority")) |v| std.ascii.eqlIgnoreCase(v, "high") and peerIsThisMachine(c) else false;
+        c.priority = if (findHeaderValue(headers, "x-mlx-priority")) |v| std.ascii.eqlIgnoreCase(v, "high") and (peerIsThisMachine(c) or http_server.g_api_key != null) else false;
         c.clearAblation();
         c.ablation_key = findHeaderValue(headers, "x-ablation-key");
         c.session_key = if (findHeaderValue(headers, "x-session-key")) |v| sessionTag(v) else 0;
@@ -755,6 +756,9 @@ test "Conn partitions a request with its X-Cache-Group and clears it when the ne
 test "Conn: X-MLX-Priority: high from this machine marks its own request only" {
     const io = std.Io.Threaded.global_single_threaded.io();
     const local: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 4242 } };
+    const prev_key = http_server.g_api_key;
+    defer http_server.g_api_key = prev_key;
+    http_server.g_api_key = null;
     var conn: Conn = undefined;
     Conn.init(&conn, .{ .socket = .{ .handle = -1, .address = local } }, io);
     try testing.expect(!conn.priority);
@@ -769,10 +773,21 @@ test "Conn: X-MLX-Priority: high from this machine marks its own request only" {
     conn.forwarded = true;
     conn.noteRequestHeaders("POST /v1/messages HTTP/1.1\r\nX-MLX-Priority: high\r\n\r\n");
     try testing.expect(!conn.priority);
-    // From another machine the header is a normal request, the trust a LoRA path needs.
+    // With a key set, only clients that hold it get past the gate, so a proxied one may ask too.
+    http_server.g_api_key = "k";
+    conn.noteRequestHeaders("POST /v1/messages HTTP/1.1\r\nX-MLX-Priority: high\r\n\r\n");
+    try testing.expect(conn.priority);
+    http_server.g_api_key = null;
+    // From another machine without a key the header is a normal request.
     const remote: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 10, 0, 0, 9 }, .port = 4242 } };
     Conn.init(&conn, .{ .socket = .{ .handle = -1, .address = remote } }, io);
     conn.noteRequestHeaders("POST /v1/messages HTTP/1.1\r\nX-MLX-Priority: high\r\n\r\n");
+    try testing.expect(!conn.priority);
+    // With a key it counts, and only for the value `high`.
+    http_server.g_api_key = "k";
+    conn.noteRequestHeaders("POST /v1/messages HTTP/1.1\r\nX-MLX-Priority: high\r\n\r\n");
+    try testing.expect(conn.priority);
+    conn.noteRequestHeaders("POST /v1/messages HTTP/1.1\r\nX-MLX-Priority: low\r\n\r\n");
     try testing.expect(!conn.priority);
 }
 

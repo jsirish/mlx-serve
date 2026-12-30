@@ -81,7 +81,7 @@ Sampling + logprobs + streams:
 
 Who may call:
 - **Browser pages pass `auth.admitBrowser`** (`--allow-origins`); no response head writes `Access-Control-Allow-Origin`: `Conn` adds it to whatever head goes out, relayed ones too.
-- **Owner-only acts test `peerIsThisMachine`, not `peerIsLoopback`** (key exemption, `/launch`, the `--lan-share` gate, host LoRA paths, provider and peer keys, loopback cache transfer, `X-MLX-Priority`): a same-host reverse proxy connects from loopback.
+- **Owner-only acts test `peerIsThisMachine`, not `peerIsLoopback`** (key exemption, `/launch`, the `--lan-share` gate, host LoRA paths, provider and peer keys, loopback cache transfer, `X-MLX-Priority` when no key is set): a same-host reverse proxy connects from loopback.
 - **A secret for curl goes through `curl_auth.AuthHeader`**, never argv: every local user reads the process table.
 - **No `SO_SNDTIMEO` or `O_NONBLOCK` under a `std` socket writer**: it panics on `EAGAIN`. Accepted sockets send through `Conn.drain`.
 
