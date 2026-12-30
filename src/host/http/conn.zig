@@ -783,6 +783,12 @@ test "Conn: X-MLX-Priority: high from this machine marks its own request only" {
     Conn.init(&conn, .{ .socket = .{ .handle = -1, .address = remote } }, io);
     conn.noteRequestHeaders("POST /v1/messages HTTP/1.1\r\nX-MLX-Priority: high\r\n\r\n");
     try testing.expect(!conn.priority);
+    // With a key it counts, and only for the value `high`.
+    http_server.g_api_key = "k";
+    conn.noteRequestHeaders("POST /v1/messages HTTP/1.1\r\nX-MLX-Priority: high\r\n\r\n");
+    try testing.expect(conn.priority);
+    conn.noteRequestHeaders("POST /v1/messages HTTP/1.1\r\nX-MLX-Priority: low\r\n\r\n");
+    try testing.expect(!conn.priority);
 }
 
 test "Conn: a request's X-Ablation line rides both response heads, and the next request starts without it or the key" {

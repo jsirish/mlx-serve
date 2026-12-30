@@ -275,6 +275,8 @@ pub fn handleConnection(
             try sendCacheTransferDenial(allocator, stream, verdict);
             return;
         }
+        // These routes take the transfer key, not the API key that lets another machine claim priority.
+        if (!peerIsThisMachine(stream)) stream.priority = false;
         if (!std.mem.eql(u8, method, "POST")) {
             try sendErrorResponse(allocator, stream, "404 Not Found", "not_found", "Unknown endpoint", 404);
             return;
@@ -1631,6 +1633,57 @@ test "model queue: +glp waits for its base model's slot" {
             defer _ = std.c.close(c.peer);
             try model_queue.Test.waitForDepth(q, 1);
             try std.testing.expect(c.conn.glp);
+        }
+    }.check);
+}
+
+test "model queue: X-MLX-Priority: high waits in the priority lane" {
+    const prev_key = http_server.g_api_key;
+    defer http_server.g_api_key = prev_key;
+    http_server.g_api_key = "k";
+    try checkQueueRoute(true, struct {
+        fn check(q: *model_queue.Queue) !void {
+            var c: QueueClient = .{};
+            try c.open("POST /v1/chat/completions HTTP/1.1\r\nAuthorization: Bearer k\r\nX-MLX-Priority: high\r\nContent-Length: 2\r\n\r\n{}");
+            c.conn.stream.socket.address = .{ .ip4 = .{ .bytes = .{ 192, 168, 1, 9 }, .port = 0 } };
+            try std.testing.expectEqual(.admitted, q.acquire(&c.conn));
+            defer q.release(std.testing.io);
+            const t = try std.Thread.spawn(.{}, QueueClient.run, .{&c});
+            defer t.join();
+            defer _ = std.c.close(c.peer);
+            try model_queue.Test.waitForDepth(q, 1);
+            q.mutex.lockUncancelable(std.testing.io);
+            defer q.mutex.unlock(std.testing.io);
+            try std.testing.expect(q.priority.first != null and q.ordinary.first == null);
+        }
+    }.check);
+}
+
+test "model queue: the cache transfer key alone does not claim priority" {
+    const prev = .{ http_server.g_api_key, http_server.g_cache_transfer };
+    defer {
+        http_server.g_api_key = prev[0];
+        http_server.g_cache_transfer = prev[1];
+    }
+    http_server.g_api_key = "k";
+    const transfer_key = "correct-transfer-key-01234567890123";
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(transfer_key, &digest, .{});
+    http_server.g_cache_transfer = .{ .key = digest };
+    try checkQueueRoute(true, struct {
+        fn check(q: *model_queue.Queue) !void {
+            var c: QueueClient = .{};
+            try c.open("POST /v1/cache/export HTTP/1.1\r\nAuthorization: Bearer " ++ transfer_key ++ "\r\nX-MLX-Priority: high\r\nContent-Length: 13\r\n\r\n{\"model\":\"m\"}");
+            c.conn.stream.socket.address = .{ .ip4 = .{ .bytes = .{ 192, 168, 1, 9 }, .port = 0 } };
+            try std.testing.expectEqual(.admitted, q.acquire(&c.conn));
+            defer q.release(std.testing.io);
+            const t = try std.Thread.spawn(.{}, QueueClient.run, .{&c});
+            defer t.join();
+            defer _ = std.c.close(c.peer);
+            try model_queue.Test.waitForDepth(q, 1);
+            q.mutex.lockUncancelable(std.testing.io);
+            defer q.mutex.unlock(std.testing.io);
+            try std.testing.expect(q.ordinary.first != null and q.priority.first == null);
         }
     }.check);
 }

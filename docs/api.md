@@ -93,9 +93,11 @@ tokens): the long prompt keeps at least half its speed, and a shorter one never 
 meanwhile waits for it, up to about eight chunks. `--prefill-decode-share 0` turns it off with the rest of the
 chunk-boundary admission; any other value of the header is a normal request.
 
-On a model with a request limit (`max_concurrent`), a waiting priority request also takes the next free slot ahead of
-ordinary ones. After three such starts in a row the oldest waiting ordinary request goes next. The limit, the queue's
-size and its timeout count both kinds alike, and a running request is never interrupted.
+On a model with a request limit (`max_concurrent`), a waiting priority request of any kind that uses a slot also takes
+the next free one ahead of ordinary ones. After three such starts in a row the oldest waiting ordinary request goes
+next. The limit, the queue's size and its timeout count both kinds alike, and a running request is never interrupted.
+An ordinary request can still be refused with 429 when the queue is full or its wait times out, so raise
+`queue_timeout_s` if requests run long.
 
 ### Prefill progress (`return_progress`)
 

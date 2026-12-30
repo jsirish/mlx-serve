@@ -322,7 +322,7 @@ test "model queue: concurrent clients enter in FIFO order and a disconnected wai
 
 test "model queue: priority requests start first, but every fourth start goes to a waiting ordinary one" {
     const saved = try Test.install(
-        \\{"/m":{"max_concurrent":1,"queue":8,"queue_timeout_s":5}}
+        \\{"/m":{"max_concurrent":1,"queue":7,"queue_timeout_s":5}}
     );
     defer Test.restore(saved);
     var q: Queue = .{ .model = .{ .path = "/m" } };
@@ -342,12 +342,34 @@ test "model queue: priority requests start first, but every fourth start goes to
             started += 1;
             try Test.waitForDepth(&q, i + 1);
         }
-        // Priority takes no slot of its own: the cap still holds.
+        // Priority takes no slot and no queue entry of its own: both limits still hold.
         try testing.expectEqual(1, q.snapshot(testing.io).in_flight);
+        var extra: Conn = undefined;
+        extra.io = testing.io;
+        extra.priority = true;
+        try testing.expectEqual(Queue.Result{ .full = 1 }, q.acquire(&extra));
     }
     // Two ordinary requests, then five priority ones, by arrival.
     for (clients[1..], [_]usize{ 3, 6, 0, 1, 2, 4, 5 }) |c, rank| try testing.expectEqual(rank, c.rank.?);
-    try testing.expectEqual(Queue.Counts{}, q.snapshot(testing.io));
+    try testing.expectEqual(Queue.Counts{ .rejected_total = 1 }, q.snapshot(testing.io));
+}
+
+test "model queue: a new request never takes a free slot past a waiting one of either kind" {
+    const saved = try Test.install(
+        \\{"/m":{"max_concurrent":1}}
+    );
+    defer Test.restore(saved);
+    for ([_]bool{ false, true }) |arrival_priority| {
+        var q: Queue = .{ .model = .{ .path = "/m" } };
+        // A release frees the slot before the waiter it woke takes it.
+        var waiter: Queue.Waiter = .{};
+        (if (arrival_priority) &q.ordinary else &q.priority).append(&waiter.node);
+        var arrival: Conn = undefined;
+        arrival.io = testing.io;
+        arrival.priority = arrival_priority;
+        try testing.expectEqual(.cancelled, q.acquireWithWait(&arrival, false));
+        try testing.expectEqual(0, q.snapshot(testing.io).in_flight);
+    }
 }
 
 test "model queue: metrics cover only configured models and escape their names" {
